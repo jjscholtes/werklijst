@@ -1,0 +1,13 @@
+[package]
+name = "werklijst-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+werklijst-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+rmcp = { version = "3.13", features = ["server", "transport-io", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync"] }

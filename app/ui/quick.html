@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<title>Snel toevoegen</title>
+<link rel="stylesheet" href="style.css">
+<style>
+html, body { background: #141518; overflow: hidden; }
+.q { display: flex; flex-direction: column; height: 100vh; border: 1px solid #2A2C31; border-radius: 12px; overflow: hidden; }
+.q-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid #1E2024; }
+.q-head input { flex: 1; border: 0; background: none; font-size: 16px; outline: none; }
+.q-list { display: flex; flex-direction: column; padding: 6px; max-height: 148px; overflow-y: auto; }
+.q-opt { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 10px; border: 0; border-radius: 8px; background: none; text-align: left; color: #EDEDEF; }
+.q-opt .mono { font-size: 11px; color: #8B8D94; width: 30px; }
+.q-opt.sel { background: rgba(242,181,68,.12); }
+.q-opt.sel .mono { color: #F2B544; }
+.q-opt.new { color: #8B8D94; }
+.q-lines { flex: 1; display: flex; flex-direction: column; gap: 6px; padding: 12px 16px; border-top: 1px solid #1E2024; background: #111214; }
+.q-lines textarea { flex: 1; border: 0; background: none; resize: none; font-size: 14px; line-height: 1.5; color: #D9DADD; outline: none; }
+.q-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-top: 1px solid #1E2024; font-size: 12px; color: #8B8D94; }
+</style>
+</head>
+<body>
+<div class="q">
+  <div class="q-head" data-tauri-drag-region>
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="5" fill="none" stroke="#8B8D94" stroke-width="1.5"/><path d="M11 11l3.5 3.5" stroke="#8B8D94" stroke-width="1.5" stroke-linecap="round"/></svg>
+    <input id="find" placeholder="Bij welk item? Of typ een nieuw item…" aria-label="Item zoeken">
+    <kbd>esc</kbd>
+  </div>
+  <div class="q-list" id="opts" role="listbox"></div>
+  <div class="q-lines">
+    <span class="label">Stappen, één per regel</span>
+    <textarea id="lines" placeholder="gedaan: besproken met Sanne&#10;Sessie inplannen met Bram vr" aria-label="Stappen"></textarea>
+  </div>
+  <div class="q-foot">
+    <span id="summary">↑↓ kies item · tab naar stappen</span>
+    <button class="btn" id="go">Toevoegen ⌘↵</button>
+  </div>
+</div>
+<div id="toast"></div>
+<script src="quick.js"></script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+/target
+/app/src-tauri/gen
+/app/src-tauri/target
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
