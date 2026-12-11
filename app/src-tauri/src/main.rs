@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{Manager, State, WebviewWindow};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-use werklijst_core::{Item, Label, Proposal, Store, SOURCE_USER};
+use werklijst_core::{Item, Label, WeekSummary, Proposal, Store, SOURCE_USER};
 
 struct Db(Mutex<Store>);
 
@@ -22,6 +22,8 @@ struct Snapshot {
     today: String,
     labels: Vec<Label>,
     open_count: i64,
+    /// Items waar deze week iets mee is afgerond (voor het Week-filter).
+    done_this_week: usize,
     items: Vec<Item>,
     inbox: Vec<Proposal>,
 }
@@ -34,6 +36,12 @@ fn snapshot(db: State<Db>) -> Res<Snapshot> {
             today: s.today().format("%Y-%m-%d").to_string(),
             labels: s.labels()?,
             open_count: s.open_count()?,
+            done_this_week: s
+                .week_summary(s.today())?
+                .entries
+                .iter()
+                .filter(|e| e.finished_on.is_some() || !e.recurring_done.is_empty() || !e.steps_done.is_empty())
+                .count(),
             items: s.list_items(None, true)?,
             inbox: s.proposals()?,
         })
@@ -68,6 +76,12 @@ fn add_item(db: State<Db>, title: String, labels: Vec<String>) -> Res<Item> {
 #[tauri::command]
 fn edit_item(db: State<Db>, id: i64, title: String) -> Res<Item> {
     run(&db, |s| s.edit_item(id, &title))
+}
+
+/// Weekoverzicht; `offset` 0 = deze week, -1 = vorige week.
+#[tauri::command]
+fn week_summary(db: State<Db>, offset: i64) -> Res<WeekSummary> {
+    run(&db, |s| s.week_summary(s.today() + chrono::Duration::weeks(offset.min(0))))
 }
 
 #[tauri::command]
@@ -222,6 +236,7 @@ fn main() {
             edit_item,
             set_item_done,
             set_repeat,
+            week_summary,
             delete_item,
             add_step,
             set_step_done,

@@ -112,6 +112,42 @@ pub struct Upcoming {
     pub step: Step,
 }
 
+/// Eén item in het weekoverzicht: wat er die week mee gebeurd is.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WeekEntry {
+    pub item_id: i64,
+    pub title: String,
+    pub labels: Vec<String>,
+    /// Het item is deze week afgevinkt (datum).
+    pub finished_on: Option<String>,
+    /// Terugkerend item: data waarop het deze week is afgerond.
+    pub recurring_done: Vec<String>,
+    /// Stappen die deze week zijn afgevinkt (updates), met datum.
+    pub steps_done: Vec<WeekStep>,
+    /// Notities van deze week.
+    pub notes: Vec<WeekStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WeekStep {
+    pub text: String,
+    /// `YYYY-MM-DD`.
+    pub on: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WeekSummary {
+    /// Maandag, `YYYY-MM-DD`.
+    pub from: String,
+    /// Zondag, `YYYY-MM-DD`.
+    pub to: String,
+    /// ISO-weeknummer.
+    pub week: u32,
+    pub entries: Vec<WeekEntry>,
+    /// Kant-en-klare tekst om te kopiëren.
+    pub text: String,
+}
+
 pub struct Store {
     conn: Connection,
     today_override: Option<NaiveDate>,
@@ -207,6 +243,7 @@ impl Store {
         )?;
         let store = Self { conn, today_override: None };
         store.migrate()?;
+        store.migrate_v3()?;
         Ok(store)
     }
 
@@ -268,6 +305,20 @@ impl Store {
         }
         tx.execute_batch("PRAGMA user_version = 2")?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Versie 3: logboek van afgeronde keren van terugkerende items (voor het weekoverzicht).
+    fn migrate_v3(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS completions (
+                id INTEGER PRIMARY KEY,
+                item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                done_on TEXT NOT NULL,
+                steps TEXT NOT NULL DEFAULT '[]'
+             );
+             CREATE INDEX IF NOT EXISTS completions_done_on ON completions(done_on);",
+        )?;
         Ok(())
     }
 
@@ -556,6 +607,16 @@ impl Store {
                     let anchor = anchor.as_deref().and_then(parse_iso);
                     let base = next_on.as_deref().and_then(parse_iso).map_or(today, |n| n.max(today));
                     let next = rule.first_after(base, anchor);
+                    let done_steps: Vec<WeekStep> = self
+                        .load_steps(id)?
+                        .into_iter()
+                        .filter(|st| st.done)
+                        .map(|st| WeekStep { on: st.done_on.unwrap_or_else(|| iso(today)), text: st.text })
+                        .collect();
+                    self.conn.execute(
+                        "INSERT INTO completions (item_id, done_on, steps) VALUES (?1, ?2, ?3)",
+                        params![id, iso(today), serde_json::to_string(&done_steps)?],
+                    )?;
                     self.conn.execute(
                         "UPDATE items SET next_on = ?2, last_done = ?3, done = 0, done_on = NULL WHERE id = ?1",
                         params![id, iso(next), iso(today)],
@@ -631,6 +692,68 @@ impl Store {
             out.push(Upcoming { item_id, item_title: item.title, labels: item.labels, step });
         }
         Ok(out)
+    }
+
+    // ---------- weekoverzicht ----------
+
+    /// Wat er in de week van `day` (maandag t/m zondag) is afgerond en bijgewerkt.
+    pub fn week_summary(&self, day: NaiveDate) -> Result<WeekSummary> {
+        use chrono::Datelike;
+        let from = day - chrono::Duration::days(day.weekday().num_days_from_monday() as i64);
+        let to = from + chrono::Duration::days(6);
+        let (f, t) = (iso(from), iso(to));
+        let in_week = |d: &str| d >= f.as_str() && d <= t.as_str();
+
+        let mut ids: Vec<i64> = vec![];
+        for sql in [
+            "SELECT id FROM items WHERE done = 1 AND done_on BETWEEN ?1 AND ?2",
+            "SELECT DISTINCT item_id FROM steps WHERE done = 1 AND done_on BETWEEN ?1 AND ?2",
+            "SELECT DISTINCT item_id FROM notes WHERE written_on BETWEEN ?1 AND ?2",
+            "SELECT DISTINCT item_id FROM completions WHERE done_on BETWEEN ?1 AND ?2",
+        ] {
+            let mut st = self.conn.prepare(sql)?;
+            for id in st.query_map(params![f, t], |r| r.get::<_, i64>(0))? {
+                let id = id?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+
+        let mut entries = vec![];
+        for id in ids {
+            let it = self.get_item(id)?;
+            let mut recurring_done = vec![];
+            let mut steps_done: Vec<WeekStep> = vec![];
+            let mut st = self.conn.prepare("SELECT done_on, steps FROM completions WHERE item_id = ?1 AND done_on BETWEEN ?2 AND ?3 ORDER BY done_on")?;
+            for row in st.query_map(params![id, f, t], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (on, steps) = row?;
+                recurring_done.push(on);
+                let logged: Vec<WeekStep> = serde_json::from_str(&steps).unwrap_or_default();
+                steps_done.extend(logged.into_iter().filter(|s| in_week(&s.on)));
+            }
+            steps_done.extend(
+                it.steps
+                    .iter()
+                    .filter(|s| s.done && s.done_on.as_deref().is_some_and(in_week))
+                    .map(|s| WeekStep { text: s.text.clone(), on: s.done_on.clone().unwrap() }),
+            );
+            steps_done.sort_by(|a, b| a.on.cmp(&b.on));
+            let notes = it
+                .notes
+                .iter()
+                .filter(|n| in_week(&n.written_on))
+                .rev()
+                .map(|n| WeekStep { text: n.text.clone(), on: n.written_on.clone() })
+                .collect();
+            let finished_on = it.done_on.clone().filter(|d| it.done && in_week(d));
+            entries.push(WeekEntry { item_id: id, title: it.title, labels: it.labels, finished_on, recurring_done, steps_done, notes });
+        }
+        // Eerst afgerond, dan terugkerend, dan voortgang; binnen elk deel op titel.
+        entries.sort_by_key(|e| (e.finished_on.is_none(), e.recurring_done.is_empty(), e.title.to_lowercase()));
+        let week = from.iso_week().week();
+        let text = week_text(week, from, to, &entries);
+        Ok(WeekSummary { from: f, to: t, week, entries, text })
     }
 
     // ---------- notities ----------
@@ -810,6 +933,37 @@ mod tests {
     }
 
     #[test]
+    fn week_summary_collects_done_work() {
+        let mut s = store(); // do 10 dec, week 50 (7 t/m 13 dec)
+        let a = s.add_item("Iconen", &["Klant".into()]).unwrap();
+        s.add_step(a.id, "gedaan: voorstel gedeeld", SOURCE_USER).unwrap();
+        s.set_item_done(a.id, true).unwrap();
+        let b = s.add_item("Nieuwsbrief", &[]).unwrap();
+        s.add_step(b.id, "gedaan: eerste versie", SOURCE_USER).unwrap();
+        s.add_step(b.id, "Versturen vr", SOURCE_USER).unwrap();
+        let r = s.add_item("Agenda rondsturen elke werkdag", &[]).unwrap();
+        s.add_step(r.id, "gedaan: agenda gemaakt", SOURCE_USER).unwrap();
+        s.set_item_done(r.id, true).unwrap();
+        s.set_today(NaiveDate::from_ymd_opt(2026, 12, 11).unwrap());
+        s.set_item_done(r.id, true).unwrap();
+        s.add_item("Niets mee gedaan", &[]).unwrap();
+
+        let w = s.week_summary(NaiveDate::from_ymd_opt(2026, 12, 13).unwrap()).unwrap();
+        assert_eq!((w.from.as_str(), w.to.as_str(), w.week), ("2026-12-07", "2026-12-13", 50));
+        assert_eq!(w.entries.len(), 3);
+        assert_eq!(w.entries[0].title, "Iconen");
+        assert_eq!(w.entries[1].recurring_done.len(), 2);
+        assert_eq!(w.entries[1].steps_done.len(), 1, "stap van de eerste keer blijft bewaard");
+        assert!(w.text.contains("Afgerond\n- Iconen [Klant]\n  - voorstel gedeeld"), "{}", w.text);
+        assert!(w.text.contains("Agenda rondsturen (2×)"), "{}", w.text);
+        assert!(w.text.contains("Voortgang\n- Nieuwsbrief\n  - eerste versie"), "{}", w.text);
+        assert!(!w.text.contains("Versturen"));
+        let vorige = s.week_summary(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()).unwrap();
+        assert!(vorige.entries.is_empty());
+        assert!(vorige.text.contains("Niets afgevinkt"));
+    }
+
+    #[test]
     fn items_steps_notes() {
         let s = store();
         let it = s.add_item("Software security excel", &[]).unwrap();
@@ -914,4 +1068,48 @@ fn parse_rule(text: &str, today: NaiveDate) -> Result<Rule> {
     Rule::parse(text, today).ok_or_else(|| {
         anyhow!("herhaling '{text}' niet begrepen; probeer 'elke di', 'elke werkdag', 'elke 2 weken vr' of 'elke maand de 1e'")
     })
+}
+
+fn week_text(week: u32, from: NaiveDate, to: NaiveDate, entries: &[WeekEntry]) -> String {
+    let tag = |e: &WeekEntry| if e.labels.is_empty() { String::new() } else { format!(" [{}]", e.labels.join(", ")) };
+    let mut out = format!("Week {week} ({} – {})\n", short_date(from), short_date(to));
+    if entries.is_empty() {
+        out.push_str("\nNiets afgevinkt deze week.\n");
+        return out;
+    }
+    let steps = |e: &WeekEntry, out: &mut String| {
+        for s in &e.steps_done {
+            out.push_str(&format!("  - {}\n", s.text));
+        }
+    };
+    let finished: Vec<_> = entries.iter().filter(|e| e.finished_on.is_some()).collect();
+    if !finished.is_empty() {
+        out.push_str("\nAfgerond\n");
+        for e in finished {
+            out.push_str(&format!("- {}{}\n", e.title, tag(e)));
+            steps(e, &mut out);
+        }
+    }
+    let recurring: Vec<_> = entries.iter().filter(|e| e.finished_on.is_none() && !e.recurring_done.is_empty()).collect();
+    if !recurring.is_empty() {
+        out.push_str("\nTerugkerend\n");
+        for e in recurring {
+            let n = e.recurring_done.len();
+            let times = if n > 1 { format!(" ({n}×)") } else { String::new() };
+            out.push_str(&format!("- {}{}{}\n", e.title, times, tag(e)));
+            steps(e, &mut out);
+        }
+    }
+    let progress: Vec<_> = entries
+        .iter()
+        .filter(|e| e.finished_on.is_none() && e.recurring_done.is_empty() && !e.steps_done.is_empty())
+        .collect();
+    if !progress.is_empty() {
+        out.push_str("\nVoortgang\n");
+        for e in progress {
+            out.push_str(&format!("- {}{}\n", e.title, tag(e)));
+            steps(e, &mut out);
+        }
+    }
+    out
 }

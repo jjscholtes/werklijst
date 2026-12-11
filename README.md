@@ -7,6 +7,7 @@ Een simpele todo-app voor je werk, als Mac-app in Rust ([Tauri](https://tauri.ap
 - Notities per item, elk met de datum van die dag.
 - **To Do** toont alles; labels werken als filters.
 - Terugkerende items: eindig de titel met `elke di`, `elke werkdag`, `elke 2 weken vr` of `elke maand de 1e`.
+- Weekoverzicht: wat je die week hebt afgerond en bijgewerkt, om te kopiëren of door Claude te laten samenvatten.
 - Overal snel iets toevoegen met ⌘⇧Spatie.
 - Claude zet voorstellen in een **Inbox**; niets komt in je lijst zonder jouw akkoord.
 

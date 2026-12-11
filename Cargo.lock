@@ -4125,6 +4125,7 @@ name = "werklijst"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "serde",
  "serde_json",
  "tauri",
@@ -4152,6 +4153,7 @@ name = "werklijst-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "rmcp",
  "schemars 1.2.3",
  "serde",

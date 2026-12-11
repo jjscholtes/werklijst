@@ -8,6 +8,7 @@ description = "Werklijst: todo-app met stappen, notities en een Inbox voor Claud
 tauri-build = { version = "2.8", features = [] }
 
 [dependencies]
+chrono = { workspace = true }
 werklijst-core.workspace = true
 werklijst-mcp = { path = "../../mcp" }
 anyhow.workspace = true

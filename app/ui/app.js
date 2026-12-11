@@ -22,7 +22,9 @@ const state = {
   propEdits: {},       // voorstel-id -> aangepaste tekst
   armedDelete: null,   // item-id waarvoor "verwijderen" één keer is geklikt
   query: '',
-  hideDone: false,
+  weekOffset: 0,       // 0 = deze week, -1 = vorige
+  week: null,          // weekoverzicht van de server
+  archiveQuery: '',
 };
 
 // ---------- hulpjes ----------
@@ -75,7 +77,12 @@ async function refresh() {
   // Label weg (bijv. verwijderd)? Terug naar het overzicht.
   const l = viewLabel();
   if (l && !state.snap.labels.some((x) => x.name.toLowerCase() === l.toLowerCase())) state.view = 'todo';
+  if (state.view === 'week') await loadWeek();
   render();
+}
+
+async function loadWeek() {
+  try { state.week = await invoke('week_summary', { offset: state.weekOffset }); } catch (e) { toast(String(e), true); }
 }
 
 // ---------- afgeleide lijsten ----------
@@ -91,18 +98,38 @@ function dateChip(iso) {
   return `<span class="chip${n < 0 ? ' late' : ''}">${dueLabel(iso)}</span>`;
 }
 
+// Afgevinkte items blijven tot en met de vrijdag na het afvinken in de lijst staan (onderaan),
+// daarna staan ze alleen nog in het Archief.
+function archived(it) {
+  if (!it.done || !it.done_on) return false;
+  const d = parseIso(it.done_on);
+  const friday = new Date(d); friday.setDate(d.getDate() + ((5 - d.getDay() + 7) % 7));
+  return parseIso(state.snap.today) > friday;
+}
+const matchesQuery = (i, q) => i.title.toLowerCase().includes(q)
+  || i.steps.some((s) => s.text.toLowerCase().includes(q))
+  || i.notes.some((n) => n.text.toLowerCase().includes(q))
+  || i.labels.some((l) => l.toLowerCase().includes(q));
+
 function visibleItems() {
   const { items } = state.snap;
   const q = state.query.trim().toLowerCase();
   if (q) {
-    return items.filter((i) => i.title.toLowerCase().includes(q)
-      || i.steps.some((s) => s.text.toLowerCase().includes(q))
-      || i.notes.some((n) => n.text.toLowerCase().includes(q)));
+    return items.filter((i) => matchesQuery(i, q));
+  }
+  if (state.view === 'archief') {
+    const aq = state.archiveQuery.trim().toLowerCase();
+    return items.filter((i) => i.done && (!aq || matchesQuery(i, aq)))
+      .sort((a, b) => (b.done_on ?? '').localeCompare(a.done_on ?? '') || b.id - a.id);
   }
   if (state.view === 'gepland') {
     return items.filter((i) => !i.done && openDated(i)).sort((a, b) => openDated(a).localeCompare(openDated(b)));
   }
-  return items.filter((i) => inView(i) && !(state.hideDone && i.done));
+  // Open items eerst, afgevinkte (van deze werkweek) onderaan; nieuwste afgevinkt bovenaan in dat deel.
+  const open = items.filter((i) => inView(i) && !i.done);
+  const done = items.filter((i) => inView(i) && i.done && !archived(i))
+    .sort((a, b) => (b.done_on ?? '').localeCompare(a.done_on ?? ''));
+  return [...open, ...done];
 }
 
 // ---------- weergave ----------
@@ -114,7 +141,8 @@ function render() {
   const key = f?.dataset?.key;
   const sel = key && 'selectionStart' in f ? [f.selectionStart, f.selectionEnd] : null;
 
-  document.getElementById('app').innerHTML = header() + (state.view === 'inbox' && !state.query ? inbox() : list());
+  document.getElementById('side').innerHTML = sidebar();
+  document.getElementById('app').innerHTML = header() + ((state.query ? list() : state.view === 'inbox' ? inbox() : state.view === 'week' ? weekView() : list()));
 
   if (key) {
     const el = document.querySelector(`[data-key="${key}"]`);
@@ -126,65 +154,84 @@ function header() {
   const { snap } = state;
   const today = parseIso(snap.today);
   const dated = snap.items.filter((i) => !i.done && openDated(i)).length;
-  let title = state.view === 'inbox' ? 'Inbox' : state.view === 'gepland' ? 'Gepland' : (viewLabel() ?? OVERVIEW);
+  let title = state.view === 'inbox' ? 'Inbox' : state.view === 'gepland' ? 'Gepland' : state.view === 'week' ? 'Week' : state.view === 'archief' ? 'Archief' : (viewLabel() ?? OVERVIEW);
   let sub;
   if (state.query) { title = 'Zoeken'; sub = `Resultaten voor “${esc(state.query)}”`; }
   else if (state.view === 'inbox') sub = snap.inbox.length ? `${snap.inbox.length} voorstel${snap.inbox.length > 1 ? 'len' : ''} van Claude wachten op jouw akkoord` : 'Niets te keuren';
+  else if (state.view === 'archief') sub = 'Alle afgeronde items, nieuwste bovenaan. Vink uit om een item terug te zetten.';
+  else if (state.view === 'week') sub = state.week ? `Week ${state.week.week} · ${short(state.week.from)} – ${short(state.week.to)} · wat je hebt afgerond en bijgewerkt` : '';
   else if (state.view === 'gepland') sub = 'Open stappen met een datum en terugkerende items, eerstvolgende bovenaan';
   else {
     const its = snap.items.filter(inView);
     sub = `${viewLabel() ? 'Filter op label · ' : 'Alle items · '}${its.filter((i) => !i.done).length} open · ${its.filter((i) => !i.done && openDated(i)).length} met een datum`;
   }
 
-  const pills = [
-    pill('inbox', 'Inbox', snap.inbox.length, '#F2B544', snap.inbox.length > 0),
-    pill('gepland', 'Gepland', dated, '#F2B544', false, true),
-    pill('todo', OVERVIEW, snap.open_count, '#8B8D94'),
-  ].join('') + '<span class="pill-sep" aria-hidden="true"></span>'
-    + snap.labels.map((l) => pill('label:' + l.name, l.name, l.open_count, labelColor(l.name))).join('');
-  const addGroup = state.newLabel === null
-    ? '<button class="pill add" data-action="start-label">+ Label</button>'
-    : `<input class="pill-input" data-key="new-label" data-bind="newLabel" placeholder="Naam label…" value="${esc(state.newLabel)}" autofocus>`;
-
   return `
-  <header class="top">
-    <div class="brand"><span class="logo">${CHECK.replace('11', '14').replace('11', '14')}</span>Werklijst</div>
-    <div class="meta">
-      <input class="search" type="search" data-key="search" data-bind="query" placeholder="Zoeken…  ⌘K" value="${esc(state.query)}">
-      <span>Snel toevoegen <kbd>⌘⇧␣</kbd></span>
-    </div>
-  </header>
   <div class="hero">
     <span class="eyebrow">${DAYS[today.getDay()]} ${today.getDate()} ${MONTHS[today.getMonth()]}</span>
     <h1>${esc(title)}</h1>
     <span class="sub">${sub}</span>
-    <nav class="filters">${pills}${addGroup}</nav>
   </div>`;
 }
 
-function pill(view, label, count, color, hot, square) {
+function sidebar() {
+  const { snap } = state;
+  const dated = snap.items.filter((i) => !i.done && openDated(i)).length;
+  const addLabel = state.newLabel === null
+    ? '<button class="side-add" data-action="start-label" title="Nieuw label" aria-label="Nieuw label">+</button>'
+    : '';
+  const labelInput = state.newLabel === null ? ''
+    : `<input class="side-input" data-key="new-label" data-bind="newLabel" placeholder="Naam label…" value="${esc(state.newLabel)}" autofocus>`;
+  return `
+  <div class="brand"><span class="logo">${CHECK.replace('11', '14').replace('11', '14')}</span>Werklijst</div>
+  <button class="new-btn" data-action="new-item"><span>+ Nieuw item</span><kbd>⌘N</kbd></button>
+  <input class="search" type="search" data-key="search" data-bind="query" placeholder="Zoeken…  ⌘K" value="${esc(state.query)}">
+  <nav class="side-nav">
+    ${navItem('inbox', 'Inbox', snap.inbox.length, '#F2B544', snap.inbox.length > 0, true)}
+    ${navItem('gepland', 'Gepland', dated, '#F2B544', false, true)}
+    ${navItem('week', 'Week', snap.done_this_week ?? '', '#4ADE80', false, true)}
+    ${navItem('archief', 'Archief', snap.items.filter((i) => i.done).length, '#8B8D94', false, true)}
+  </nav>
+  <nav class="side-nav">
+    ${navItem('todo', OVERVIEW, snap.open_count, '#E8E6E1')}
+    <div class="side-head"><span>Labels</span>${addLabel}</div>
+    ${snap.labels.map((l) => navItem('label:' + l.name, l.name, l.open_count, labelColor(l.name))).join('')}
+    ${labelInput}
+    ${!snap.labels.length && state.newLabel === null ? '<span class="side-empty">Nog geen labels</span>' : ''}
+  </nav>
+  <div class="side-foot">Snel toevoegen <kbd>⌘⇧␣</kbd></div>`;
+}
+
+function navItem(view, label, count, color, hot, square) {
   const on = state.view === view && !state.query;
-  return `<button class="pill${on ? ' on' : ''}" data-action="view" data-view="${esc(view)}">
-    <span class="dot" style="background:${color};${square ? 'border-radius:2px' : ''}"></span>${esc(label)}
-    <span class="count${hot && !on ? ' hot' : ''}">${count}</span></button>`;
+  return `<button class="nav-item${on ? ' on' : ''}" data-action="view" data-view="${esc(view)}">
+    <span class="dot" style="background:${color};${square ? 'border-radius:2px' : ''}"></span><span class="nav-label">${esc(label)}</span>
+    <span class="count${hot ? ' hot' : ''}">${count}</span></button>`;
 }
 
 function list() {
   const items = visibleItems();
-  const canAdd = !state.query && state.view !== 'gepland';
-  let html = '<div class="list">';
-  if (!items.length && !canAdd) html += '<div class="empty">Niets gevonden.</div>';
-  html += items.map(itemHtml).join('');
+  const canAdd = !state.query && state.view !== 'gepland' && state.view !== 'archief';
+  let html = '';
+  if (state.view === 'archief' && !state.query) {
+    html += `<input class="search archive-search" type="search" data-key="archive-search" data-bind="archiveQuery" placeholder="Zoek in afgeronde items, stappen en notities…" value="${esc(state.archiveQuery)}">`;
+  }
+  html += '<div class="list">';
+  if (!items.length && !canAdd) html += `<div class="empty">${state.view === 'archief' && !state.archiveQuery ? 'Nog niets afgerond.' : 'Niets gevonden.'}</div>`;
+  const splitDone = state.view !== 'archief' && !state.query;
+  const openItems = splitDone ? items.filter((i) => !i.done) : items;
+  const doneItems = splitDone ? items.filter((i) => i.done) : [];
+  html += openItems.map(itemHtml).join('');
   if (canAdd) {
     html += `<label class="new-item"><span class="plus">+</span>
       <input data-key="new-item" data-bind="newItem" placeholder="${viewLabel() ? `Nieuw item met label ${esc(viewLabel())}…` : 'Nieuw item…'}   eindig met “elke di” voor terugkerend" value="${esc(state.newItem)}"></label>`;
   }
-  html += '</div>';
-  if (canAdd) {
-    const doneCount = state.snap.items.filter((i) => inView(i) && i.done).length;
-    if (doneCount) html += `<div class="item-tools"><button class="link-btn" data-action="toggle-done">${state.hideDone ? `Toon ${doneCount} afgevinkt` : 'Verberg afgevinkt'}</button></div>`;
+  if (doneItems.length) {
+    html += '<div class="done-divider"><span>Afgerond deze week</span><span class="mono">gaat na vrijdag naar het Archief</span></div>';
+    html += doneItems.map(itemHtml).join('');
   }
-  return html;
+  html += '</div>';
+  return state.view === 'archief' ? `<div class="archive">${html}</div>` : html;
 }
 
 function itemHtml(it) {
@@ -194,13 +241,14 @@ function itemHtml(it) {
   const cls = ['item', it.done && 'done', act && 'active'].filter(Boolean).join(' ');
   const title = state.editingTitle === it.id
     ? `<input class="title-input" data-key="title-${it.id}" data-bind="titleDraft" value="${esc(state.titleDraft)}">`
-    : `<button class="title" data-action="open" data-id="${it.id}" ${act ? 'data-dbl="edit-title"' : ''} title="${act ? 'Dubbelklik om te wijzigen' : ''}">${esc(it.title)}</button>`;
+    : `<button class="title editable" data-action="edit-title" data-id="${it.id}" title="Klik om te wijzigen">${esc(it.title)}</button><span class="grow-fill"></span>`;
 
   let html = `<div class="${cls}">
-    <div class="row">
+    <div class="row" data-action="open" data-id="${it.id}">
       <span class="num">#${it.id}</span>
       <button class="check${it.done ? ' on' : ''}" aria-label="Item afvinken" data-action="item-done" data-id="${it.id}" data-done="${it.done}">${CHECK}</button>
       ${title}
+      ${it.done && it.done_on ? `<span class="chip quiet">klaar ${short(it.done_on)}</span>` : ''}
       ${it.repeat ? `<span class="rchip" title="Terugkerend">↻ ${esc(it.repeat)}</span>${dateChip(it.next_on)}` : ''}
       ${it.labels.filter((l) => !viewLabel() || l.toLowerCase() !== viewLabel().toLowerCase()).map(labelChip).join('')}
       ${it.notes.length ? '<svg width="14" height="14" viewBox="0 0 16 16" role="img" aria-label="Heeft notities"><path d="M3 2.5h7l3 3v8H3z" fill="none" stroke="#8B8D94" stroke-width="1.3" stroke-linejoin="round"/><path d="M5.5 8h5M5.5 10.5h3.5" stroke="#8B8D94" stroke-width="1.3" stroke-linecap="round"/></svg>' : ''}
@@ -259,10 +307,47 @@ function panelHtml(it) {
     </div>
     <div class="item-tools">
       <span>Labels</span><span class="ltoggles">${labels || '<span class="mono">nog geen labels, maak er een met + Label</span>'}</span>
-      <button class="link-btn" data-action="edit-title" data-id="${it.id}">Titel wijzigen</button>
       <button class="link-btn danger${state.armedDelete === it.id ? ' armed' : ''}" data-action="del-item" data-id="${it.id}">${state.armedDelete === it.id ? 'Echt verwijderen?' : 'Verwijderen'}</button>
     </div>
   </div>`;
+}
+
+function weekView() {
+  const w = state.week;
+  if (!w) return '<div class="list"><div class="empty">Laden…</div></div>';
+  const nav = `<div class="week-nav">
+    <button class="btn ghost" data-action="week-prev">← Vorige week</button>
+    ${state.weekOffset < 0 ? '<button class="btn ghost" data-action="week-now">Deze week</button><button class="btn ghost" data-action="week-next">Volgende week →</button>' : ''}
+    <span class="grow"></span>
+    <button class="btn" data-action="week-copy">Kopieer als tekst</button>
+  </div>`;
+  const row = (e, extra) => `<div class="item week-item">
+    <div class="row"><span class="num">#${e.item_id}</span><span class="title static">${esc(e.title)}</span>${extra}${e.labels.map(labelChip).join('')}</div>
+    ${e.steps_done.length || e.notes.length ? `<div class="steps">${e.steps_done.map((s) => `<div class="step done"><span class="check sq on">${CHECK.replace(/11/g, '9')}</span><span class="step-text">${esc(s.text)}</span><span class="chip quiet">${short(s.on)}</span></div>`).join('')}
+      ${e.notes.map((n) => `<div class="step note-line"><span class="mono">✎</span><span class="step-text">${esc(n.text.split('\n')[0])}</span><span class="chip quiet">${short(n.on)}</span></div>`).join('')}</div>` : ''}
+  </div>`;
+  const parts = [
+    ['Afgerond', w.entries.filter((e) => e.finished_on), (e) => `<span class="chip quiet">${short(e.finished_on)}</span>`],
+    ['Terugkerend', w.entries.filter((e) => !e.finished_on && e.recurring_done.length), (e) => `<span class="rchip">↻ ${e.recurring_done.length}×</span>`],
+    ['Voortgang', w.entries.filter((e) => !e.finished_on && !e.recurring_done.length && e.steps_done.length), () => ''],
+    ['Alleen notities', w.entries.filter((e) => !e.finished_on && !e.recurring_done.length && !e.steps_done.length), () => ''],
+  ].filter(([, list]) => list.length);
+  let html = '<div class="week">' + nav;
+  if (!parts.length) return html + '<div class="list"><div class="empty">Niets afgevinkt in deze week.</div></div></div>';
+  for (const [name, list, extra] of parts) {
+    html += `<div class="week-head"><span class="label">${name}</span><span class="mono">${list.length}</span></div><div class="list">${list.map((e) => row(e, extra(e))).join('')}</div>`;
+  }
+  return html + '</div>';
+}
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* terugval hieronder */ }
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  return ok;
 }
 
 function proposalText(p) {
@@ -319,7 +404,7 @@ document.addEventListener('input', (e) => {
   const el = e.target;
   if (el.dataset.bind) {
     state[el.dataset.bind] = el.value;
-    if (el.dataset.bind === 'query') render();
+    if (el.dataset.bind === 'query' || el.dataset.bind === 'archiveQuery') render();
   }
   if (el.dataset.prop) state.propEdits[el.dataset.prop] = el.value;
 });
@@ -328,6 +413,11 @@ document.addEventListener('keydown', async (e) => {
   const el = e.target;
   const bind = el.dataset?.bind;
 
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
+    e.preventDefault();
+    startNewItem();
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     document.querySelector('[data-key="search"]')?.focus();
@@ -335,6 +425,7 @@ document.addEventListener('keydown', async (e) => {
   }
   if (e.key === 'Escape') {
     if (bind === 'query') { state.query = ''; el.blur(); render(); return; }
+    if (bind === 'archiveQuery') { state.archiveQuery = ''; render(); return; }
     if (bind === 'newLabel') { state.newLabel = null; render(); return; }
     if (bind === 'titleDraft') { state.editingTitle = null; render(); return; }
     state.active = null; state.draft = ''; state.noteDraft = ''; state.armedDelete = null;
@@ -379,9 +470,8 @@ document.addEventListener('keydown', async (e) => {
     toast(it.repeat ? `Terugkerend: ${it.repeat}, volgende keer ${dueLabel(it.next_on)}` : 'Herhaling uit');
     render();
   } else if (bind === 'titleDraft') {
-    const id = state.editingTitle;
-    state.editingTitle = null;
-    await call('edit_item', { id, title: state.titleDraft.trim() });
+    e.preventDefault();
+    await saveTitle();
   } else if (el.dataset.prop) {
     await approve(Number(el.dataset.prop));
   }
@@ -401,9 +491,16 @@ document.addEventListener('click', async (e) => {
   const id = Number(el.dataset.id);
   switch (el.dataset.action) {
     case 'view':
-      state.view = el.dataset.view; state.query = ''; state.active = null; render(); break;
+      state.view = el.dataset.view; state.query = ''; state.active = null;
+      if (state.view === 'week') { state.weekOffset = 0; await loadWeek(); }
+      render(); break;
+    case 'week-prev': state.weekOffset -= 1; await loadWeek(); render(); break;
+    case 'week-next': state.weekOffset = Math.min(0, state.weekOffset + 1); await loadWeek(); render(); break;
+    case 'week-now': state.weekOffset = 0; await loadWeek(); render(); break;
+    case 'week-copy':
+      toast((await copyText(state.week.text)) ? 'Weekoverzicht gekopieerd' : 'Kopiëren lukte niet', false); break;
     case 'open':
-      if (state.active === id && el.dataset.dbl) { if (e.detail === 2) startTitleEdit(id); break; }
+      if (el.classList.contains('row') && e.target.closest('input, textarea')) break;
       state.active = state.active === id ? null : id;
       state.draft = ''; state.noteDraft = ''; state.armedDelete = null;
       state.repeatDraft = state.snap.items.find((i) => i.id === id)?.repeat ?? '';
@@ -411,7 +508,9 @@ document.addEventListener('click', async (e) => {
       if (state.active) document.querySelector(`[data-key="step-${id}"]`)?.focus();
       break;
     case 'item-done': {
-      const it = await call('set_item_done', { id, done: el.dataset.done !== 'true' });
+      const done = el.dataset.done !== 'true';
+      if (done) await strikeThrough(el);
+      const it = await call('set_item_done', { id, done });
       if (it.repeat) toast(`Afgerond. Volgende keer: ${dueLabel(it.next_on)}`);
       break;
     }
@@ -422,17 +521,19 @@ document.addEventListener('click', async (e) => {
     case 'del-note':
       await call('delete_note', { id }); break;
     case 'edit-title':
+      if (state.active !== id) { state.active = id; state.draft = ''; state.noteDraft = ''; state.armedDelete = null;
+        state.repeatDraft = state.snap.items.find((i) => i.id === id)?.repeat ?? ''; }
       startTitleEdit(id); break;
     case 'del-item':
       if (state.armedDelete === id) { state.armedDelete = null; state.active = null; await call('delete_item', { id }); }
       else { state.armedDelete = id; render(); }
       break;
+    case 'new-item':
+      startNewItem(); break;
     case 'start-label':
       state.newLabel = ''; render(); document.querySelector('[data-key="new-label"]')?.focus(); break;
     case 'toggle-label':
       await call('set_label', { itemId: id, label: el.dataset.label, on: el.dataset.on !== 'true' }); break;
-    case 'toggle-done':
-      state.hideDone = !state.hideDone; render(); break;
     case 'approve':
       await approve(id); break;
     case 'reject':
@@ -447,7 +548,48 @@ document.addEventListener('click', async (e) => {
   }
 });
 
+// Trekt een lijn door de titel (per tekstregel) en wacht tot de animatie klaar is.
+function strikeThrough(check) {
+  const title = check.closest('.row')?.querySelector('.title');
+  check.classList.add('on');
+  if (!title || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return Promise.resolve();
+  const range = document.createRange();
+  range.selectNodeContents(title);
+  const box = title.getBoundingClientRect();
+  for (const r of range.getClientRects()) {
+    const line = document.createElement('span');
+    line.className = 'strike-line';
+    line.style.left = `${r.left - box.left}px`;
+    line.style.top = `${r.top - box.top + r.height / 2}px`;
+    line.style.width = `${r.width}px`;
+    title.appendChild(line);
+  }
+  title.classList.add('striking');
+  return new Promise((res) => setTimeout(res, 480));
+}
+
+// Naar het invoerveld voor een nieuw item; vanuit Inbox, Gepland, Week of Archief eerst naar To Do.
+function startNewItem() {
+  if (state.query || !(state.view === 'todo' || viewLabel())) { state.view = 'todo'; state.query = ''; }
+  state.active = null;
+  render();
+  const el = document.querySelector('[data-key="new-item"]');
+  el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  el?.focus({ preventScroll: true });
+}
+
+async function saveTitle() {
+  const id = state.editingTitle;
+  if (id === null) return;
+  state.editingTitle = null;
+  const it = state.snap.items.find((i) => i.id === id);
+  const title = state.titleDraft.trim();
+  if (!title || title === it?.title) { render(); return; }
+  await call('edit_item', { id, title });
+}
+
 document.addEventListener('focusout', (e) => {
+  if (e.target.dataset?.bind === 'titleDraft' && state.editingTitle !== null) setTimeout(saveTitle);
   if (e.target.dataset?.bind === 'newLabel' && !state.newLabel?.trim()) { state.newLabel = null; setTimeout(render); }
 });
 
@@ -456,7 +598,8 @@ function startTitleEdit(id) {
   state.editingTitle = id; state.titleDraft = it.title;
   render();
   const el = document.querySelector(`[data-key="title-${id}"]`);
-  el?.focus(); el?.select();
+  el?.focus();
+  el?.setSelectionRange(el.value.length, el.value.length);
 }
 
 // Wijzigingen van de MCP-server (bijv. nieuwe voorstellen) komen binnen via een korte poll.
@@ -464,7 +607,11 @@ setInterval(async () => {
   if (document.hidden) return;
   try {
     const snap = await invoke('snapshot');
-    if (JSON.stringify(snap) !== JSON.stringify(state.snap)) { state.snap = snap; render(); }
+    if (JSON.stringify(snap) !== JSON.stringify(state.snap)) {
+      state.snap = snap;
+      if (state.view === 'week') await loadWeek();
+      render();
+    }
   } catch (_) { /* volgende keer opnieuw */ }
 }, 3000);
 window.addEventListener('focus', refresh);

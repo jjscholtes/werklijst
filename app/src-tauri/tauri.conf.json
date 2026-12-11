@@ -16,8 +16,8 @@
         "url": "index.html",
         "width": 1100,
         "height": 820,
-        "minWidth": 420,
-        "minHeight": 480,
+        "minWidth": 760,
+        "minHeight": 520,
         "backgroundColor": "#0E0F11",
         "titleBarStyle": "Overlay",
         "hiddenTitle": true

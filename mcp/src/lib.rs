@@ -11,11 +11,11 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use werklijst_core::{Item, Label, Proposal, ProposalKind, Store, Upcoming};
+use werklijst_core::{Item, Label, WeekSummary, Proposal, ProposalKind, Store, Upcoming};
 
 const INSTRUCTIONS: &str = "Werklijst is de werk-todolijst van de gebruiker. 'To Do' is het overzicht met alle items. Items kunnen labels hebben (zoals 'Klant', 'App') \
 die als filter werken; een item kan meerdere labels hebben of geen. Onder een item staan stappen (taken of afgevinkte updates) en notities met een datum.\n\n\
-Lezen mag altijd: list_labels, list_items, get_item, search, upcoming, list_inbox.\n\
+Lezen mag altijd: list_labels, list_items, get_item, search, upcoming, week_summary, list_inbox.\n\
 Schrijven gaat ALTIJD via propose: dat zet voorstellen in de Inbox, de gebruiker keurt ze goed in de app.\n\n\
 Werkwijze bij een gesprek of transcriptie:\n\
 1. Zoek eerst met search of list_items bij welk bestaand item een punt hoort.\n\
@@ -26,6 +26,7 @@ Werkwijze bij een gesprek of transcriptie:\n\
 6. Iets dat steeds terugkomt op vaste dagen: een 'item' met 'repeat', bijv. 'elke di', 'elke werkdag', \
 'elke 2 weken vr', 'elke maand de 1e'. Een terugkerend item afvinken = deze keer afgerond; het schuift door naar next_on.\n\
 Geef bij propose een korte bron mee, zoals 'Transcriptie: sprint refinement' of 'Chat: gesprek met Sanne'. \
+Vraagt de gebruiker om een weeksamenvatting: gebruik week_summary en schrijf een korte, zakelijke samenvatting per thema. \
 Houd stappen kort en in de stijl van de lijst (Nederlands, zakelijk, geen hoofdletters overal).";
 
 #[derive(Clone)]
@@ -58,6 +59,12 @@ struct SearchArgs {
 struct UpcomingArgs {
     /// Aantal dagen vooruit, standaard 7. Achterstallige stappen staan er altijd bij.
     days: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct WeekArgs {
+    /// 0 = deze week, 1 = vorige week, enzovoort. Standaard 0.
+    weeks_ago: Option<i64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -132,6 +139,15 @@ impl Werklijst {
         self.with(|s| {
             let days = a.days.unwrap_or(7);
             Ok(Json(UpcomingList { steps: s.upcoming(days)?, recurring: s.recurring_due(days)? }))
+        })
+    }
+
+    #[tool(description = "Weekoverzicht: wat er in een week (ma t/m zo) is afgerond, welke stappen zijn afgevinkt \
+(updates), terugkerende items en notities. Bevat ook een kant-en-klare tekst. Gebruik dit voor een weeksamenvatting.")]
+    async fn week_summary(&self, Parameters(a): Parameters<WeekArgs>) -> Result<Json<WeekSummary>, String> {
+        self.with(|s| {
+            let day = s.today() - chrono::Duration::weeks(a.weeks_ago.unwrap_or(0).max(0));
+            Ok(Json(s.week_summary(day)?))
         })
     }
 
